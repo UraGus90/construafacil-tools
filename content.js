@@ -555,7 +555,9 @@
         <label style="margin-top:10px">Downloads simultâneos (velocidade)</label>
         <input type="number" id="cf-dlConc" min="1" max="8" step="1" value="4">
         <p class="hint">Quantos anexos são buscados ao mesmo tempo ao gerar o ZIP.
-        Mais alto = mais rápido. Se algum anexo falhar sempre, baixe para <b>1</b>.</p>
+        Mais alto = mais rápido. Se algum anexo falhar sempre, baixe para <b>1</b>.
+        Cada arquivo é conferido pelo nome antes de entrar no ZIP; se o sistema devolver
+        arquivos trocados, a extensão baixa tudo de novo, um por vez, e passa a usar 1.</p>
         <button class="btn ghost" id="cf-dlAllSeq">Baixar um a um (sem ZIP)</button>
         <label style="margin-top:10px">Intervalo do modo "um a um" (segundos)</label>
         <input type="number" id="cf-dlGap" min="0.3" max="10" step="0.1" value="1.5">
@@ -845,11 +847,15 @@
     m = cd.match(/filename="?([^";]+)"?/i); if (m) return m[1].trim();
     return "";
   }
+  // Texto da coluna "Nome do arquivo" da linha do botão. O botão pode estar numa
+  // tabela de leiaute dentro da célula "Ações": sobe até a linha da tabela de anexos.
   function rowFileName(el) {
-    const table = el.closest("table"); const row = el.closest("tr");
-    if (!table || !row) return "";
-    const fi = fileColIndex(table);
-    return fi >= 0 ? cellText(row, fi) : "";
+    const anexoTables = getAnexoTables();
+    for (let row = el.closest("tr"); row; row = row.parentElement && row.parentElement.closest("tr")) {
+      const table = row.closest("table");
+      if (anexoTables.includes(table)) { const fi = fileColIndex(table); return fi >= 0 ? cellText(row, fi) : ""; }
+    }
+    return "";
   }
   // Descobre o parâmetro que identifica a ação ao "clicar" o elemento.
   function addTriggerParam(params, el) {
@@ -883,9 +889,10 @@
     if (ct.includes("text/html") || ct.includes("application/xml")) throw new Error("voltou uma página, não um arquivo");
     const blob = await resp.blob();
     if (!blob.size) throw new Error("arquivo vazio");
-    let name = filenameFromResponse(resp) || rowFileName(el) || `anexo_${idx + 1}`;
+    const serverName = filenameFromResponse(resp);
+    let name = serverName || rowFileName(el) || `anexo_${idx + 1}`;
     name = name.replace(/[\\/:*?"<>|]+/g, "_").trim() || `anexo_${idx + 1}`;
-    return { blob, name };
+    return { blob, name, serverName };
   }
   function uniqueName(name, files) {
     let base = name, ext = "";
@@ -895,6 +902,54 @@
     const has = (n) => files.some((f) => f.name.toLowerCase() === n.toLowerCase());
     while (has(cand)) cand = `${base} (${k++})${ext}`;
     return cand;
+  }
+
+  /* ---- conferência: o arquivo que chegou é mesmo o da linha pedida? ---- */
+  // Com vários anexos pedidos ao mesmo tempo, o sistema chegou a devolver o arquivo de
+  // OUTRA linha: num projeto dividido em partes, a part2, a part3… vinham todas como
+  // "arquivo.part1.rar" e entravam no ZIP como "arquivo.part1 (1).rar". O nome que o
+  // sistema manda no cabeçalho é comparado com a coluna "Nome do arquivo" da linha.
+
+  // Chave de comparação: só letras e dígitos ASCII, em minúsculas. Tolera maiúsculas,
+  // espaços, pontuação, %20 e acentuação estragada no cabeçalho ("Ã§" no lugar de "ç").
+  function nameKey(s) {
+    s = String(s || "");
+    if (/%[0-9a-f]{2}/i.test(s)) { try { s = decodeURIComponent(s); } catch (e) {} }
+    return s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  }
+  const stripExt = (s) => String(s || "").replace(/\.[a-z0-9]{1,5}$/i, "");
+  // Mesmo nome, admitindo que um dos dois venha sem a extensão.
+  function sameName(a, b) {
+    const ka = nameKey(a), kb = nameKey(b);
+    if (!ka || !kb) return false;
+    return ka === kb || nameKey(stripExt(a)) === kb || ka === nameKey(stripExt(b));
+  }
+  // Situação de cada anexo recebido: "ok" (o nome confere com a linha), "trocado" (o
+  // nome é o de outra linha da tabela) ou "incerto" (sem nome para conferir, ou um nome
+  // que não bate com linha nenhuma). Também é suspeito o conteúdo idêntico em linhas de
+  // nomes diferentes, salvo quando todos os nomes conferem (mesmo arquivo anexado duas vezes).
+  function auditAnexos(got, expected, allNames) {
+    const status = got.map((g, i) => {
+      if (!g) return null;
+      const sn = g.serverName, rn = expected[i];
+      if (!sn || !rn) return "incerto";
+      if (sameName(sn, rn)) return "ok";
+      return allNames.some((n) => !sameName(n, rn) && sameName(sn, n)) ? "trocado" : "incerto";
+    });
+    const suspect = new Set(status.map((s, i) => (s === "trocado" ? i : -1)).filter((i) => i >= 0));
+    const byContent = new Map();
+    got.forEach((g, i) => {
+      if (!g) return;
+      const k = g.data.length + ":" + g.crc;
+      if (!byContent.has(k)) byContent.set(k, []);
+      byContent.get(k).push(i);
+    });
+    const sameRow = (a, b) => !!(expected[a] && expected[b] && sameName(expected[a], expected[b]));
+    byContent.forEach((idx) => {
+      if (idx.length < 2 || !idx.some((a) => idx.some((b) => !sameRow(a, b)))) return;
+      idx.forEach((i) => { if (status[i] !== "ok") suspect.add(i); });
+    });
+    return { status, suspect: [...suspect].sort((a, b) => a - b) };
   }
   function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
@@ -942,13 +997,19 @@
     downloading = true;
     const t0 = Date.now();
     try {
+      // nome que cada linha mostra, e o de todas as linhas de anexo da página
+      const expected = els.map((el) => rowFileName(el));
+      const allNames = [...new Set(expected.concat(...getAnexoTables().map((t) => {
+        const fi = fileColIndex(t);
+        return fi < 0 ? [] : anexoDataRows(t).map((r) => cellText(r, fi));
+      })))].filter(Boolean);
       const got = new Array(els.length).fill(null);
       let next = 0, done = 0;
       const show = () => setStatus(`Baixando ${done}/${els.length}…`);
       const grab = async (i) => {
-        const { blob, name } = await fetchAnexoBlob(els[i], i);
+        const { blob, name, serverName } = await fetchAnexoBlob(els[i], i);
         const data = new Uint8Array(await blob.arrayBuffer());
-        got[i] = { name, data, crc: crc32(data) };
+        got[i] = { name, serverName, data, crc: crc32(data) };
       };
       show();
       const lanes = Math.max(1, Math.min(DL_CONCURRENCY, els.length));
@@ -959,31 +1020,51 @@
         }
       }));
 
-      // segunda tentativa, sequencial, só para os que não vieram
-      const missing = got.map((g, i) => (g ? -1 : i)).filter((i) => i >= 0);
-      if (missing.length && lanes > 1) {
-        for (let k = 0; k < missing.length; k++) {
-          setStatus(`Tentando de novo ${k + 1}/${missing.length}…`);
-          try { await grab(missing[k]); } catch (e) {}
-          await sleep(120);
-        }
+      // Conferência e segunda rodada, um por vez. Entram nela os que falharam (quando a
+      // primeira rodada foi em paralelo) e os suspeitos de terem vindo trocados. Se o
+      // sistema trocou arquivos com vários pedidos simultâneos, nenhum resultado daquela
+      // rodada é confiável: todos são baixados de novo.
+      let audit = auditAnexos(got, expected, allNames);
+      const mixed = lanes > 1 && audit.suspect.length > 0;
+      const redo = mixed ? els.map((_, i) => i)
+        : got.map((_, i) => i).filter((i) => (!got[i] && lanes > 1) || audit.suspect.includes(i));
+      for (let k = 0; k < redo.length; k++) {
+        const i = redo[k];
+        setStatus(mixed ? `Conferindo, um por vez ${k + 1}/${redo.length}…` : `Tentando de novo ${k + 1}/${redo.length}…`);
+        const prev = got[i], prevOk = audit.status[i] === "ok";
+        got[i] = null;
+        try { await grab(i); } catch (e) { if (prev && prevOk) got[i] = prev; }
+        await sleep(120);
+      }
+      if (redo.length) audit = auditAnexos(got, expected, allNames);
+      if (mixed) { // daqui em diante, um por vez (fica salvo para as próximas solicitações)
+        DL_CONCURRENCY = 1; state.dlConc = 1; saveState();
+        const f = $("#cf-dlConc"); if (f) f.value = 1;
       }
 
-      const files = []; const failed = [];
+      const files = []; const failed = []; let swapped = 0;
       got.forEach((g, i) => {
-        if (g) files.push({ name: uniqueName(g.name, files), data: g.data, crc: g.crc });
-        else failed.push(rowFileName(els[i]) || `anexo ${i + 1}`);
+        const label = expected[i] || `anexo ${i + 1}`;
+        if (!g) failed.push(label);
+        else if (audit.status[i] === "trocado") { swapped++; failed.push(`${label}  (o sistema devolveu "${g.serverName}")`); }
+        else files.push({ name: uniqueName(g.name, files), data: g.data, crc: g.crc });
       });
+      const notes = [];
+      if (mixed) notes.push("Com vários downloads ao mesmo tempo, o sistema devolveu arquivos trocados (o de uma linha no lugar do de outra). Por isso todos os anexos foram baixados de novo, um por vez, e conferidos antes de entrar no ZIP.\n\n\"Downloads simultâneos\" foi ajustado para 1 e fica assim nas próximas vezes.");
+      if (failed.length) notes.push(`${failed.length} anexo(s) não entraram no ZIP:\n- ${failed.join("\n- ")}` +
+        (files.length ? `\n\nOs outros ${files.length} foram compactados normalmente.` : "") +
+        (swapped ? "\n\nNenhum arquivo trocado foi posto no ZIP. Baixe os que faltaram pelo botão da própria linha." : "\n\nSe falhar sempre, reduza \"Downloads simultâneos\" para 1 no painel ⚙."));
       if (!files.length) {
         setStatus("Não consegui obter os anexos. Nenhum ZIP gerado.");
-        alert("Não foi possível baixar os anexos para o ZIP.\n\nProvável causa: o botão de download da tabela é diferente do esperado. Me envie o HTML de uma linha de anexo para eu ajustar.\n\nEnquanto isso, tente \"Baixar um a um (sem ZIP)\".");
+        alert(swapped ? notes.join("\n\n———\n\n") : "Não foi possível baixar os anexos para o ZIP.\n\nProvável causa: o botão de download da tabela é diferente do esperado. Me envie o HTML de uma linha de anexo para eu ajustar.\n\nEnquanto isso, tente \"Baixar um a um (sem ZIP)\".");
         clearStatus(100); return;
       }
       setStatus("Compactando…");
       const proc = (getProcesso() || "solicitacao").replace(/[^\w.-]+/g, "_");
       downloadBlob(new Blob(makeZip(files), { type: "application/zip" }), `anexos-${proc}-${new Date().toISOString().slice(0, 10)}.zip`);
       let msg = `ZIP gerado com ${files.length} arquivo(s) em ${((Date.now() - t0) / 1000).toFixed(1)}s.`;
-      if (failed.length) { msg += ` ${failed.length} falhou(aram).`; alert(`${failed.length} anexo(s) não entraram no ZIP:\n- ${failed.join("\n- ")}\n\nOs outros ${files.length} foram compactados normalmente.\n\nSe falhar sempre, reduza "Downloads simultâneos" para 1 no painel ⚙.`); }
+      if (failed.length) msg += ` ${failed.length} ficou(aram) de fora.`;
+      if (notes.length) alert(notes.join("\n\n———\n\n"));
       setStatus(msg); clearStatus(6000);
     } finally { downloading = false; }
   }
@@ -1035,7 +1116,7 @@
   $("#cf-dlAll").addEventListener("click", () => startDownloads(collectEls(getAnexoTables(), "all"), null));
   $("#cf-dlAllSeq").addEventListener("click", () => clickDownloadsOneByOne(collectEls(getAnexoTables(), "all"), null));
   $("#cf-dlGap").addEventListener("change", (e) => { const v = parseFloat(e.target.value); if (v >= 0.3 && v <= 10) DL_GAP_MS = Math.round(v * 1000); else e.target.value = (DL_GAP_MS / 1000).toFixed(1); });
-  $("#cf-dlConc").addEventListener("change", (e) => { const v = parseInt(e.target.value, 10); if (v >= 1 && v <= 8) DL_CONCURRENCY = v; else e.target.value = DL_CONCURRENCY; });
+  $("#cf-dlConc").addEventListener("change", (e) => { const v = parseInt(e.target.value, 10); if (v >= 1 && v <= 8) { DL_CONCURRENCY = v; state.dlConc = v; saveState(); } else e.target.value = DL_CONCURRENCY; });
   $("#cf-clearAll").addEventListener("click", clearAllFilters);
   $("#cf-reattach").addEventListener("click", () => { getTables().forEach(attachFilters); initAnexos(); });
 
@@ -1049,7 +1130,10 @@
   }, true);
   window.addEventListener("resize", closeDropdown);
 
-  try { chrome.storage.local.get(HOST_KEY, (res) => { if (res && res[HOST_KEY]) state = Object.assign(state, res[HOST_KEY]); }); } catch (e) {}
+  try { chrome.storage.local.get(HOST_KEY, (res) => {
+    if (res && res[HOST_KEY]) state = Object.assign(state, res[HOST_KEY]);
+    if (state.dlConc >= 1 && state.dlConc <= 8) { DL_CONCURRENCY = state.dlConc; $("#cf-dlConc").value = state.dlConc; }
+  }); } catch (e) {}
   try { chrome.runtime.onMessage.addListener((msg) => { if (msg && msg.action === "openPanel") { panel.classList.add("open"); refreshUI(); } }); } catch (e) {}
 
   /* ===================== inicialização e auto-reinjeção ===================== */

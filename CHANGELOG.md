@@ -4,6 +4,25 @@ Todas as mudanças relevantes desta extensão são documentadas aqui.
 O formato segue, em linhas gerais, o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/)
 e o versionamento segue o [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.4.1] - 2026-12-02
+### Corrigido
+- **Arquivos repetidos no lugar das partes ao baixar em lote.** Em projetos
+  divididos em partes, o ZIP trazia `arquivo.part1.rar`, `arquivo.part1 (1).rar`,
+  `arquivo.part1 (2).rar`… em vez de `part1`, `part2`, `part3`: com vários anexos
+  pedidos ao mesmo tempo, o sistema devolvia o arquivo de outra linha. Agora cada
+  arquivo recebido é conferido pelo nome contra a coluna "Nome do arquivo" da
+  própria linha (e pelo conteúdo, contra as demais). Se houver troca, todos os
+  anexos são baixados de novo, um por vez, e conferidos outra vez; o que continuar
+  trocado fica fora do ZIP e é listado no aviso final, com o nome que o sistema
+  devolveu.
+
+### Alterado
+- Quando o sistema troca arquivos com downloads simultâneos, o campo
+  **Downloads simultâneos** passa sozinho para 1 e o usuário é avisado.
+- O valor de **Downloads simultâneos** passa a ficar salvo entre as páginas.
+- O nome esperado de cada anexo é lido da linha da tabela mesmo quando o botão de
+  download está numa tabela de leiaute dentro da célula "Ações".
+
 ## [1.4.0] - 2026-08-07
 ### Alterado
 - **Geração do ZIP muito mais rápida.** Os anexos passam a ser buscados em

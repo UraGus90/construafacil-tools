@@ -38,6 +38,12 @@ Adiciona ao painel do Construa Fácil estes recursos:
   falhar sempre, reduza para **1**.
 - Se algum anexo falhar, a extensão **tenta de novo um a um**; os que vierem são
   compactados normalmente e ela avisa quais não entraram.
+- **Cada arquivo é conferido** antes de entrar no ZIP: o nome que o sistema devolve
+  precisa ser o da coluna "Nome do arquivo" daquela linha. Se o sistema devolver o
+  arquivo de outra linha (já aconteceu com projetos divididos em partes —
+  `arquivo.part1.rar`, `arquivo.part2.rar`…), a extensão baixa tudo de novo, um por
+  vez, passa a usar **1** em "Downloads simultâneos" (o ajuste fica salvo) e nunca
+  põe no ZIP um arquivo trocado: o que não se resolver é listado no aviso final.
 - **Reserva:** no painel há **"Baixar um a um (sem ZIP)"**, que clica os botões
   da página com um intervalo ajustável — use se o ZIP não funcionar.
 
